@@ -153,6 +153,50 @@ test("WebDAV answers: any prefix or default namespace, 404 responses, hrefs in o
   assert.equal(cdata.entries[0].props.get("calendar-data")!.text, "BEGIN:VCALENDAR & more");
 });
 
+test("iCloud: discovery moves to the account's partition host and keeps one spelling", async () => {
+  const ms = (inner: string) =>
+    `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/">${inner}</d:multistatus>`;
+  const answered = (href: string, props: string) =>
+    `<d:response><d:href>${href}</d:href><d:propstat><d:prop>${props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
+  const seen: string[] = [];
+  const ic = new client.CalDavClient(async (r) => {
+    seen.push(`${r.method} ${r.url}`);
+    const url = new URL(r.url);
+    if (url.hostname !== "caldav.icloud.com" && url.hostname !== "p70-caldav.icloud.com") return { status: 400, body: "", headers: {} };
+    if (url.pathname === "/.well-known/caldav") return { status: 404, body: "", headers: {} };
+    if (url.pathname === "/")
+      return { status: 207, body: ms(answered("/", "<d:current-user-principal><d:href>/123/principal/</d:href></d:current-user-principal>")), headers: {} };
+    if (url.pathname === "/123/principal/")
+      return { status: 207, body: ms(answered("/123/principal/", "<c:calendar-home-set><d:href>https://p70-caldav.icloud.com:443/123/calendars/</d:href></c:calendar-home-set>")), headers: {} };
+    if (url.pathname === "/123/calendars/")
+      return {
+        status: 207,
+        body: ms(
+          answered(
+            "/123/calendars/",
+            "<d:resourcetype><d:collection/></d:resourcetype>",
+          ) +
+            answered(
+              "https://caldav.icloud.com/123/calendars/home/",
+              "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:displayname>Privat</d:displayname><c:supported-calendar-component-set><c:comp name=\"VEVENT\"/></c:supported-calendar-component-set><d:current-user-privilege-set><d:privilege><d:write/></d:privilege></d:current-user-privilege-set>",
+            ),
+        ),
+        headers: {},
+      };
+    return { status: 404, body: "", headers: {} };
+  });
+  const found = await ic.discover(new URL("https://caldav.icloud.com"));
+  assert.deepEqual(found, { principal: "https://p70-caldav.icloud.com/123/principal/", home: "https://p70-caldav.icloud.com/123/calendars/" });
+  const list = await ic.calendars(found.home);
+  assert.deepEqual(list.map((c) => [c.url, c.name]), [["https://p70-caldav.icloud.com/123/calendars/home/", "Privat"]]);
+  assert.equal(
+    client.canonicalUrl("https://caldav.icloud.com/123/calendars/home/a.ics", "https://p70-caldav.icloud.com/123/calendars/home/"),
+    "https://p70-caldav.icloud.com/123/calendars/home/a.ics",
+  );
+  assert.equal(client.canonicalUrl("https://evil.example/123/calendars/home/", "https://p70-caldav.icloud.com/123/calendars/"), null);
+  assert.ok(seen.some((line) => line.includes("p70-caldav.icloud.com/123/calendars/")));
+});
+
 test("connecting: discovery from the server address, only writable event calendars, the password sealed", async (t) => {
   capture(t);
   // Wrong password: nothing stored.

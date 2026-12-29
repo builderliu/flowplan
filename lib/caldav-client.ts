@@ -96,6 +96,20 @@ export function parseMultistatus(body: string): { entries: DavEntry[]; syncToken
 
 /* ---------- Paths ---------- */
 
+// iCloud answers discovery on caldav.icloud.com but hands out the account's
+// calendar home on a partition host (pNN-caldav.icloud.com), and answers
+// sometimes name the gateway again. Both serve the same account, so they are
+// treated as one origin, spelled as the partition host when either side is one.
+const icloudPartition = (host: string) => /^p\d+-caldav\.icloud\.com$/i.test(host);
+const davOrigin = (url: URL, base: URL): string | null => {
+  if (url.origin === base.origin) return base.origin;
+  const a = url.hostname.toLowerCase(),
+    b = base.hostname.toLowerCase();
+  const sibling = (h: string) => h === "caldav.icloud.com" || icloudPartition(h);
+  if (!sibling(a) || !sibling(b)) return null;
+  if (icloudPartition(a)) return url.origin;
+  return base.origin;
+};
 // One spelling per resource: servers answer with "%40" or "@", full URLs or
 // paths. Null for another origin.
 export function canonicalUrl(href: string, base: string): string | null {
@@ -105,7 +119,8 @@ export function canonicalUrl(href: string, base: string): string | null {
   } catch {
     return null;
   }
-  if (url.origin !== new URL(base).origin) return null;
+  const origin = davOrigin(url, new URL(base));
+  if (!origin) return null;
   const path = url.pathname
     .split("/")
     .map((segment) => {
@@ -116,7 +131,7 @@ export function canonicalUrl(href: string, base: string): string | null {
       }
     })
     .join("/");
-  return `${url.origin}${path}`;
+  return `${origin}${path}`;
 }
 // Event ids are their paths; the calendar's origin is added for requests.
 export const pathOf = (url: string) => new URL(url).pathname;
@@ -183,23 +198,25 @@ export class CalDavClient {
     const candidates = input.pathname === "/" || input.pathname === "" ? [wellKnown, new URL("/", input)] : [input, wellKnown];
     let principal: string | null = null,
       home: string | null = null;
+    const propOf = (entries: DavEntry[], name: string) => entries.find((e) => e.props.has(name))?.props.get(name);
     for (const candidate of candidates) {
       const found = await this.propfindFollowing(candidate, PROPFIND_PRINCIPAL);
-      const props = found.result?.entries[0]?.props;
-      if (!props) continue;
-      const homeHref = hrefIn(props.get("calendar-home-set"));
-      const principalHref = hrefIn(props.get("current-user-principal"));
+      if (!found.result) continue;
+      const homeHref = hrefIn(propOf(found.result.entries, "calendar-home-set"));
+      const principalHref = hrefIn(propOf(found.result.entries, "current-user-principal"));
       if (homeHref) home = canonicalUrl(homeHref, found.url.toString());
       if (principalHref) principal = canonicalUrl(principalHref, found.url.toString());
       if (home || principal) break;
     }
     if (!home && principal) {
       const found = await this.propfindFollowing(new URL(principal), PROPFIND_PRINCIPAL);
-      const homeHref = hrefIn(found.result?.entries[0]?.props.get("calendar-home-set"));
+      const homeHref = hrefIn(propOf(found.result?.entries || [], "calendar-home-set"));
       if (homeHref) home = canonicalUrl(homeHref, found.url.toString());
     }
     if (!home) throw new DavFailed("discovery", 404);
     if (!isCollection(home)) home += "/";
+    // Keep the principal on the home's host (iCloud's partition).
+    if (principal) principal = canonicalUrl(principal, home) || principal;
     return { principal: principal || home, home };
   }
 
